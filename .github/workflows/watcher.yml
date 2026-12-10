@@ -1,0 +1,47 @@
+name: G2G watcher
+
+on:
+  schedule:
+    - cron: "2-57/5 * * * *"   # every 5 minutes
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "What to run"
+        type: choice
+        options: ["--test", "--dry-run", "--once"]
+        default: "--test"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: g2g-watcher
+
+env:
+  MAX_PRICE: "35"   # your max price in USD
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install requests beautifulsoup4
+      - name: Check G2G
+        env:
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          DISCORD_USER_ID: ${{ secrets.DISCORD_USER_ID }}
+        run: python g2g_watcher.py ${{ inputs.mode || '--once' }} --max "$MAX_PRICE"
+      - name: Remember seen listings
+        if: always()
+        run: |
+          [ -f seen_offers.json ] || exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add seen_offers.json
+          git diff --cached --quiet && exit 0
+          git commit -m "Update seen listings"
+          git push
