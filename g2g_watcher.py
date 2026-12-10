@@ -67,7 +67,7 @@ WATCHES = [
     },
     {
         "name": "Black Knight full access",
-        "query": "Black Knight skin",
+        "query": "Black Knight",
         "must_contain": ["black knight", "full access"],
         "any_of": [],
         "must_not_contain": [],
