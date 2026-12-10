@@ -58,6 +58,20 @@ WATCHES = [
         "any_of": [],                              # at least ONE of these (empty = no check), e.g. ["all platforms", "pc"]
         "must_not_contain": [],                    # NONE of these, e.g. ["abandoned", "ps4"]
     },
+    {
+        "name": "Ikonik",
+        "query": "Ikonik skin",
+        "must_contain": ["ikonik", "full access"],
+        "any_of": [],
+        "must_not_contain": [],
+    },
+    {
+        "name": "Black Knight full access",
+        "query": "Black Knight skin",
+        "must_contain": ["black knight", "full access"],
+        "any_of": [],
+        "must_not_contain": [],
+    },
     # {
     #     "name": "Renegade Raider",
     #     "query": "Renegade Raider",
