@@ -18,7 +18,7 @@ concurrency:
   group: g2g-watcher
 
 env:
-  MAX_PRICE: "4000"   # your max price in USD
+  MAX_PRICE: "400"   # your max price in USD
 
 jobs:
   check:
