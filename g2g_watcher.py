@@ -1,67 +1,418 @@
-name: G2G watcher
+"""
+G2G Fortnite account watcher -> Discord webhook alert (prices shown in SEK)
 
-on:
-  schedule:
-    - cron: "2-57/5 * * * *"   # start a run every 5 minutes (GitHub may start it a few minutes late)
-  workflow_dispatch:
-    inputs:
-      mode:
-        description: "What to run"
-        type: choice
-        options: ["--test", "--dry-run", "--once"]
-        default: "--test"
+Setup:
+    pip install requests beautifulsoup4
 
-permissions:
-  contents: write   # saves seen_offers.json back to the repo
-  actions: write    # lets the keep-alive step stop GitHub from pausing the schedule
+Run:
+    python g2g_watcher.py --test          # sends a test message to your Discord (checks webhook + ping)
+    python g2g_watcher.py --dry-run       # one check: prints what it sees, sends nothing
+    python g2g_watcher.py                 # run the watcher
+    python g2g_watcher.py --once          # one real check, then exit (used by GitHub)
+    python g2g_watcher.py --once --for 240  # keep checking for ~240 seconds, then exit (used by GitHub)
+    python g2g_watcher.py --max 80        # same, but with a different max price for this run
+"""
+import json
+import os
+import random
+import re
+import sys
+import time
+import unicodedata
+from pathlib import Path
+from urllib.parse import quote_plus
 
-# Only one run at a time. A new run waits for the current one to finish
-# (it does NOT cancel it), so checks never overlap and state never gets mixed up.
-concurrency:
-  group: g2g-watcher
-  cancel-in-progress: false
+import requests
+from bs4 import BeautifulSoup
 
-env:
-  MAX_PRICE: "35"        # your max price in USD
-  RUN_SECONDS: "240"     # each run keeps checking for this long (about once a minute)
+# =====================================================================
+#  SETTINGS
+# =====================================================================
+# Never write these here. They are read from GitHub secrets (environment variables).
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
+DISCORD_USER_ID = os.environ.get("DISCORD_USER_ID", "").strip()
 
-jobs:
-  check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v5
+# --- price limit: you get pinged for any NEW listing at or below MAX_PRICE ---
+MAX_PRICE = 60              # <<< CHANGE THIS any time (or run with: --max 80)
+MIN_PRICE = 0               # optional: raise it to ignore suspiciously cheap listings
+PRICE_CURRENCY = "USD"      # the currency MAX_PRICE / MIN_PRICE are in: "USD" or "SEK"
+                            # (alerts always show the price in SEK either way)
 
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
+# False = the first check only memorises what's already listed, and you're pinged
+#         only for listings that show up AFTER that.
+# True  = the first check also pings you for everything already listed under your max.
+ALERT_EXISTING_ON_START = False
 
-      - run: pip install requests beautifulsoup4
+CHECK_EVERY = 60            # seconds between checks (a few random seconds get added)
+MATCH_AGAINST = "title"     # "title" = listing name only, "card" = whole card (incl. seller name etc.)
+FALLBACK_USD_SEK = 9.5      # only used if the exchange-rate lookup fails
 
-      - name: Check G2G
-        env:
-          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
-          DISCORD_USER_ID: ${{ secrets.DISCORD_USER_ID }}
-          MODE: ${{ inputs.mode || '--once' }}
-        run: python g2g_watcher.py "$MODE" --max "$MAX_PRICE" --for "$RUN_SECONDS"
+# Each watch = one G2G search + its own name filters. Add as many as you like.
+# A watch can also set its own "max_price" / "min_price" to override the global ones above.
+# Word matching is a plain "contains" check: case-insensitive, "-" counts as a space,
+# and fancy unicode letters (like 𝗚𝗔𝗟𝗔𝗫𝗬) are treated as normal letters.
+WATCHES = [
+    {
+        "name": "Galaxy full access",
+        "query": "Galaxy skin",                    # what gets typed into G2G's search box
+        "must_contain": ["galaxy", "full access"], # ALL of these must be in the listing name
+        "any_of": [],                              # at least ONE of these (empty = no check), e.g. ["all platforms", "pc"]
+        "must_not_contain": [],                    # NONE of these, e.g. ["abandoned", "ps4"]
+    },
+    {
+        "name": "Ikonik",
+        "query": "Ikonik skin",
+        "must_contain": ["ikonik", "full access"],
+        "any_of": [],
+        "must_not_contain": [],
+    },
+    {
+        "name": "Black Knight full access",
+        "query": "Black Knight",
+        "must_contain": ["black knight", "full access"],
+        "any_of": [],
+        "must_not_contain": [],
+    },
+    # {
+    #     "name": "Renegade Raider",
+    #     "query": "Renegade Raider",
+    #     "max_price": 100,                        # overrides MAX_PRICE for this watch only
+    #     "must_contain": ["renegade raider"],
+    #     "any_of": ["full access"],
+    #     "must_not_contain": ["banned"],
+    # },
+]
+# =====================================================================
 
-      - name: Remember seen listings
-        if: always()
-        run: |
-          [ -f seen_offers.json ] || exit 0
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add seen_offers.json
-          git diff --cached --quiet && exit 0
-          git commit -m "Update seen listings"
-          git push || { git pull --rebase && git push; }
+BASE = "https://www.g2g.com"
+SEEN_FILE = Path("seen_offers.json")
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+}
+OFFER_LINK = 'a[href*="/categories/fn-account/offer/"]'
+PRICE_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*(USD|EUR|SEK|GBP|NOK|DKK|CAD|AUD|CHF)\b")
+SOLD_RE = re.compile(r"(\d[\d,]*)\s+Sold\b")
 
-      # GitHub pauses scheduled workflows in public repos after 60 days without activity.
-      # Re-enabling the workflow every run counts as activity, so it keeps itself alive.
-      - name: Keep schedule alive
-        if: always()
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: gh workflow enable watcher.yml
+
+# ---------------------------------------------------------------- helpers
+def norm(s):
+    s = unicodedata.normalize("NFKC", s).lower()
+    return re.sub(r"[\s\-_]+", " ", s).strip()
+
+
+def fmt_sek(x):
+    return f"{round(x):,}".replace(",", " ") + " kr"
+
+
+_rates = {"ts": 0.0, "data": None}
+
+
+def get_rates():
+    """USD-based exchange rates, cached for an hour."""
+    if _rates["data"] and time.time() - _rates["ts"] < 3600:
+        return _rates["data"]
+    sources = [
+        ("https://open.er-api.com/v6/latest/USD", lambda j: j["rates"]),
+        ("https://api.frankfurter.app/latest?from=USD", lambda j: {**j["rates"], "USD": 1.0}),
+    ]
+    for url, extract in sources:
+        try:
+            r = requests.get(url, timeout=10)
+            r.raise_for_status()
+            rates = extract(r.json())
+            if "SEK" in rates:
+                _rates["ts"], _rates["data"] = time.time(), rates
+                return rates
+        except Exception as e:
+            print("Exchange rate lookup failed:", url, e)
+    return _rates["data"]  # stale rates (or None) if both failed
+
+
+def convert(amount, src, dst):
+    if src == dst:
+        return amount
+    rates = get_rates()
+    if rates and src in rates and dst in rates:
+        return amount / rates[src] * rates[dst]
+    if (src, dst) == ("USD", "SEK"):
+        return amount * FALLBACK_USD_SEK
+    if (src, dst) == ("SEK", "USD"):
+        return amount / FALLBACK_USD_SEK
+    return None
+
+
+# ---------------------------------------------------------------- scraping
+def offer_id_from(link):
+    return link["href"].rstrip("/").split("/")[-1]
+
+
+def find_card(link, offer_id):
+    """Climb from a link to the biggest element that contains only this one offer."""
+    card = link
+    while card.parent is not None:
+        ids = {offer_id_from(a) for a in card.parent.select(OFFER_LINK)}
+        if ids != {offer_id}:
+            break
+        card = card.parent
+    return card
+
+
+def fetch_offers(query):
+    url = f"{BASE}/categories/fn-account?q={quote_plus(query)}&sort=lowest_price"
+    r = requests.get(url, headers=HEADERS, timeout=20)
+    r.raise_for_status()
+    r.encoding = "utf-8"
+    soup = BeautifulSoup(r.text, "html.parser")
+
+    offers = {}
+    for link in soup.select(OFFER_LINK):
+        oid = offer_id_from(link)
+        if oid in offers:
+            continue
+        card = find_card(link, oid)
+        strings = [s for s in card.stripped_strings if not s.startswith("http")]
+        text = " ".join(strings)
+        found = PRICE_RE.findall(text)
+        if not found or not strings:
+            continue
+        amount, cur = found[-1]  # the price sits at the end of the card
+
+        # seller = text of the card's non-offer link(s)
+        seller_parts = [
+            t for a in card.select("a") if "/offer/" not in a.get("href", "")
+            for t in a.stripped_strings
+        ]
+        seller_text = set(seller_parts)
+        # listing title = longest text in the card, ignoring the seller and the price
+        candidates = [s for s in strings if s not in seller_text and not PRICE_RE.fullmatch(s)]
+        sold = SOLD_RE.search(text)
+
+        offers[oid] = {
+            "id": oid,
+            "title": max(candidates or strings, key=len),
+            "card": text,
+            "amount": float(amount.replace(",", "")),
+            "currency": cur,
+            "seller": " ".join(seller_parts),
+            "sold": sold.group(1) if sold else "",
+            "is_new": any(s.lower() == "new listing" for s in strings),
+            "url": f"{BASE}/categories/fn-account/offer/{oid}",
+        }
+    return list(offers.values())
+
+
+# ---------------------------------------------------------------- filtering
+def name_matches(watch, o):
+    hay = norm(o["title"] if MATCH_AGAINST == "title" else o["card"])
+    must = [norm(w) for w in watch.get("must_contain", [])]
+    any_of = [norm(w) for w in watch.get("any_of", [])]
+    banned = [norm(w) for w in watch.get("must_not_contain", [])]
+    if not all(w in hay for w in must):
+        return False
+    if any_of and not any(w in hay for w in any_of):
+        return False
+    if any(w in hay for w in banned):
+        return False
+    return True
+
+
+# ---------------------------------------------------------------- discord
+def post_discord(content):
+    """Send one message. Retries if Discord says 'slow down'."""
+    payload = {
+        "content": content[:1900],
+        # only ever ping YOU - a seller typing @everyone in a listing title can't trigger a mass ping
+        "allowed_mentions": {"users": [DISCORD_USER_ID]} if DISCORD_USER_ID else {"parse": []},
+    }
+    for _ in range(3):
+        r = requests.post(WEBHOOK_URL, json=payload, timeout=10)
+        if r.status_code == 429:
+            try:
+                wait = float(r.json().get("retry_after", 2))
+            except Exception:
+                wait = 2.0
+            time.sleep(wait + 0.5)
+            continue
+        r.raise_for_status()
+        return
+    raise RuntimeError("Discord kept rate-limiting the webhook")
+
+
+def notify(watch, o, sek):
+    ping = f"<@{DISCORD_USER_ID}> " if DISCORD_USER_ID else ""
+    flag = " 🆕" if o["is_new"] else ""
+    details = []
+    if o["seller"]:
+        details.append(f"Seller: {o['seller']}")
+    if o["sold"]:
+        details.append(f"{o['sold']} sold")
+    content = (
+        f"{ping}🚨 **{watch['name']}** — **{fmt_sek(sek)}** "
+        f"(listed at {o['amount']:,.2f} {o['currency']}){flag}\n"
+        f"{o['title']}\n"
+        + (" · ".join(details) + "\n" if details else "")
+        + o["url"]
+    )
+    post_discord(content)
+    time.sleep(1)  # stay under Discord's webhook rate limit if several hit at once
+
+
+# ---------------------------------------------------------------- main loop
+def load_seen():
+    if SEEN_FILE.exists():
+        return json.loads(SEEN_FILE.read_text())
+    return {}
+
+
+def save_seen(seen):
+    SEEN_FILE.write_text(json.dumps(seen))
+
+
+def run_cycle(seen, dry_run=False):
+    pages = {}
+    ok = True
+    for watch in WATCHES:
+        q = watch["query"]
+        if q not in pages:
+            if pages:
+                time.sleep(2)
+            try:
+                pages[q] = fetch_offers(q)
+            except Exception as e:
+                print(f"[{watch['name']}] fetch failed: {e}")
+                pages[q] = None
+        offers = pages[q]
+        if offers is None:
+            ok = False
+            continue
+
+        max_price = watch.get("max_price", MAX_PRICE)
+        min_price = watch.get("min_price", MIN_PRICE)
+        base_key = f"__baseline__:{watch['name']}"
+        first_run = (not dry_run) and (not ALERT_EXISTING_ON_START) and base_key not in seen
+        baselined = 0
+
+        if not offers:
+            # Don't mark the baseline here: if G2G just blocked us, we don't want to
+            # treat every existing listing as "new" once it starts working again.
+            print(f"[{watch['name']}] no listings found (empty search, blocked, or page layout changed)")
+            ok = False
+            continue
+
+        if dry_run:
+            print(f"\n== {watch['name']} (max {max_price:g} {PRICE_CURRENCY}) ==")
+
+        for o in offers:
+            price = convert(o["amount"], o["currency"], PRICE_CURRENCY)
+            sek = convert(o["amount"], o["currency"], "SEK")
+            if price is None or sek is None:
+                print(f"Skipping {o['url']}: can't convert {o['currency']}")
+                continue
+            name_ok = name_matches(watch, o)
+            price_ok = min_price <= price <= max_price
+
+            if dry_run:
+                if name_ok and price_ok:
+                    status = "✅ WOULD ALERT"
+                else:
+                    status = f"· name {'ok' if name_ok else 'no'} / price {'ok' if price_ok else 'no'}"
+                print(
+                    f"{status:<30} {fmt_sek(sek):>9} ({o['amount']:,.2f} {o['currency']})  "
+                    f"{o['title'][:60]}  | {o['seller']}"
+                )
+                continue
+
+            if not (name_ok and price_ok):
+                continue
+            key = f"{watch['name']}:{o['id']}"
+            if first_run:
+                seen[key] = o["amount"]
+                baselined += 1
+                continue
+            if key in seen and o["amount"] >= seen[key]:
+                continue  # already alerted at this price (or lower)
+            notify(watch, o, sek)
+            seen[key] = o["amount"]
+            save_seen(seen)
+            print("Alerted:", o["url"])
+
+        if first_run:
+            seen[base_key] = True
+            save_seen(seen)
+            print(
+                f"[{watch['name']}] first check: {baselined} matching listing(s) already up, "
+                "not pinging for those. You'll be pinged for new ones."
+            )
+    return ok
+
+
+def run_session(seen, duration):
+    """Check once, or keep checking every CHECK_EVERY seconds until `duration` seconds have passed.
+    Returns True if at least one full check went through without problems."""
+    deadline = time.time() + duration
+    any_ok = False
+    while True:
+        try:
+            if run_cycle(seen):
+                any_ok = True
+        except Exception as e:
+            print("Error:", e)
+        wait = CHECK_EVERY + random.uniform(0, 10)
+        if time.time() + wait >= deadline:
+            return any_ok
+        time.sleep(wait)
+
+
+def main():
+    global MAX_PRICE
+    if hasattr(sys.stdout, "reconfigure"):
+        # stops Windows from crashing on emoji / fancy unicode in listing names
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+    if "--max" in sys.argv:
+        try:
+            MAX_PRICE = float(sys.argv[sys.argv.index("--max") + 1])
+        except (IndexError, ValueError):
+            sys.exit("Usage: python g2g_watcher.py --max 60")
+
+    if "--dry-run" in sys.argv:
+        if not run_cycle({}, dry_run=True):
+            sys.exit(1)
+        return
+    if not WEBHOOK_URL:
+        sys.exit("WEBHOOK_URL is not set (add it as a GitHub secret).")
+
+    if "--test" in sys.argv:
+        ping = f"<@{DISCORD_USER_ID}> " if DISCORD_USER_ID else ""
+        post_discord(f"{ping}✅ G2G watcher test - if you see this, the webhook works.")
+        print("Test message sent. Check your Discord channel.")
+        return
+
+    seen = load_seen()
+    if "--once" in sys.argv:
+        duration = 0
+        if "--for" in sys.argv:
+            try:
+                duration = float(sys.argv[sys.argv.index("--for") + 1])
+            except (IndexError, ValueError):
+                sys.exit("Usage: python g2g_watcher.py --once --for 240")
+        if not run_session(seen, duration):
+            sys.exit(1)  # shows as a red X on GitHub
+        return
+    sek_max = convert(MAX_PRICE, PRICE_CURRENCY, "SEK")
+    approx = f" (about {fmt_sek(sek_max)})" if sek_max is not None else ""
+    print(f"Watching G2G, pinging for new listings up to {MAX_PRICE:g} {PRICE_CURRENCY}{approx}... (Ctrl+C to stop)")
+    while True:
+        try:
+            run_cycle(seen)
+        except Exception as e:
+            print("Error:", e)
+        time.sleep(CHECK_EVERY + random.uniform(0, 10))
+
+
+if __name__ == "__main__":
+    main()
