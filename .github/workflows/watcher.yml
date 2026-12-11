@@ -66,7 +66,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh workflow run watcher.yml -f mode=--once
+        run: |
+          for i in 1 2 3 4 5; do
+            gh workflow run watcher.yml --ref "$GITHUB_REF_NAME" -f mode=--once && exit 0
+            echo "Attempt $i failed (GitHub's API hiccuped), retrying in 15 seconds..."
+            sleep 15
+          done
+          exit 1
 
       # GitHub pauses scheduled workflows in public repos after 60 days without activity.
       # Re-enabling the workflow every run counts as activity, so it keeps itself alive.
