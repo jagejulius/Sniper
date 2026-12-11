@@ -13,6 +13,7 @@ Run:
     python g2g_watcher.py --max 80        # same, but with a different max price for this run
 """
 import json
+from datetime import datetime, timezone
 import os
 import random
 import re
@@ -54,6 +55,8 @@ FALLBACK_USD_SEK = 9.5      # only used if the exchange-rate lookup fails
 WATCHES = [
     {
         "name": "Galaxy full access",
+        "emoji": "🌌", "color": 0x9B59B6,           # shown on the Discord alert (purple)
+        "webhook_env": "WEBHOOK_GALAXY",           # optional: own Discord channel (GitHub secret name); empty = main channel
         "query": "Galaxy skin",                    # what gets typed into G2G's search box
         "must_contain": ["galaxy", "full access"], # ALL of these must be in the listing name
         "any_of": [],                              # at least ONE of these (empty = no check), e.g. ["all platforms", "pc"]
@@ -61,6 +64,8 @@ WATCHES = [
     },
     {
         "name": "Ikonik",
+        "emoji": "🎸", "color": 0xE74C3C,           # red
+        "webhook_env": "WEBHOOK_IKONIK",
         "query": "Ikonik skin",
         "must_contain": ["ikonik", "full access"],
         "any_of": [],
@@ -68,6 +73,8 @@ WATCHES = [
     },
     {
         "name": "Black Knight full access",
+        "emoji": "⚔️", "color": 0x3498DB,           # blue
+        "webhook_env": "WEBHOOK_BLACKKNIGHT",
         "query": "Black Knight",
         "must_contain": ["black knight", "full access"],
         "any_of": [],
@@ -75,6 +82,8 @@ WATCHES = [
     },
     # {
     #     "name": "Renegade Raider",
+    #     "emoji": "🪖", "color": 0x2ECC71,         # optional: emoji + colour (hex) for its alerts
+    #     "webhook_env": "WEBHOOK_RENEGADE",       # optional: its own channel
     #     "query": "Renegade Raider",
     #     "max_price": 100,                        # overrides MAX_PRICE for this watch only
     #     "must_contain": ["renegade raider"],
@@ -221,15 +230,17 @@ def name_matches(watch, o):
 
 
 # ---------------------------------------------------------------- discord
-def post_discord(content):
+def post_discord(content, embed=None, url=None):
     """Send one message. Retries if Discord says 'slow down'."""
     payload = {
         "content": content[:1900],
         # only ever ping YOU - a seller typing @everyone in a listing title can't trigger a mass ping
         "allowed_mentions": {"users": [DISCORD_USER_ID]} if DISCORD_USER_ID else {"parse": []},
     }
+    if embed:
+        payload["embeds"] = [embed]
     for _ in range(3):
-        r = requests.post(WEBHOOK_URL, json=payload, timeout=10)
+        r = requests.post(url or WEBHOOK_URL, json=payload, timeout=10)
         if r.status_code == 429:
             try:
                 wait = float(r.json().get("retry_after", 2))
@@ -244,20 +255,28 @@ def post_discord(content):
 
 def notify(watch, o, sek):
     ping = f"<@{DISCORD_USER_ID}> " if DISCORD_USER_ID else ""
-    flag = " 🆕" if o["is_new"] else ""
-    details = []
+    emoji = watch.get("emoji", "🚨")
+    fields = [{
+        "name": "Price",
+        "value": f"**{fmt_sek(sek)}**\n{o['amount']:,.2f} {o['currency']}",
+        "inline": True,
+    }]
     if o["seller"]:
-        details.append(f"Seller: {o['seller']}")
+        fields.append({"name": "Seller", "value": o["seller"][:200], "inline": True})
     if o["sold"]:
-        details.append(f"{o['sold']} sold")
-    content = (
-        f"{ping}🚨 **{watch['name']}** — **{fmt_sek(sek)}** "
-        f"(listed at {o['amount']:,.2f} {o['currency']}){flag}\n"
-        f"{o['title']}\n"
-        + (" · ".join(details) + "\n" if details else "")
-        + o["url"]
-    )
-    post_discord(content)
+        fields.append({"name": "Sold", "value": o["sold"], "inline": True})
+    embed = {
+        "title": f"{emoji} {watch['name']}",
+        "url": o["url"],                       # clicking the title opens the listing
+        "description": f"{o['title'][:300]}\n\n[Open listing]({o['url']})",
+        "color": watch.get("color", 0xE67E22),
+        "fields": fields,
+        "footer": {"text": "🆕 New listing" if o["is_new"] else "G2G"},
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    # the plain line is what shows in phone notifications and carries the @ping
+    hook = os.environ.get(watch.get("webhook_env", ""), "").strip() or WEBHOOK_URL
+    post_discord(f"{ping}{emoji} **{watch['name']}** - **{fmt_sek(sek)}**", embed, hook)
     time.sleep(1)  # stay under Discord's webhook rate limit if several hit at once
 
 
