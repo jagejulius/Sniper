@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  MAX_PRICE: "40"        # your max price in USD
+  MAX_PRICE: "150"        # your max price in USD
   RUN_SECONDS: "240"     # each run keeps checking for this long (about once a minute)
 
 jobs:
@@ -43,6 +43,9 @@ jobs:
         env:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           DISCORD_USER_ID: ${{ secrets.DISCORD_USER_ID }}
+          WEBHOOK_GALAXY: ${{ secrets.WEBHOOK_GALAXY }}
+          WEBHOOK_IKONIK: ${{ secrets.WEBHOOK_IKONIK }}
+          WEBHOOK_BLACKKNIGHT: ${{ secrets.WEBHOOK_BLACKKNIGHT }}
           MODE: ${{ inputs.mode || '--once' }}
         run: python g2g_watcher.py "$MODE" --max "$MAX_PRICE" --for "$RUN_SECONDS"
 
