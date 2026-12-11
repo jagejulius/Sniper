@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  MAX_PRICE: "35"        # your max price in USD
+  MAX_PRICE: "150"        # your max price in USD
   RUN_SECONDS: "240"     # each run keeps checking for this long (about once a minute)
 
 jobs:
